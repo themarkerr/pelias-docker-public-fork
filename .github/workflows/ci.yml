@@ -1,0 +1,89 @@
+name: CI
+
+# Everything here is build-only: no push, no secrets, no cloud access. Runs on every PR (including Dependabot's) so a
+# base-image, Action or submodule bump that breaks the build is caught before merge. The `ci` job is the single
+# required check: branch protection and dependabot-automerge both gate on it.
+on:
+  pull_request:
+  push:
+    branches: [dev, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # SC2068/SC2046 are excluded: unquoted $@ / $(...) are pervasive in the upstream pelias/docker scripts.
+      - name: shellcheck cmd/ and lib/
+        run: shellcheck --severity=warning -e SC2068,SC2046 cmd/*.sh lib/*.sh
+      - name: Validate pelias.json files parse
+        run: |
+          set -euo pipefail
+          for f in projects/*/pelias.json; do
+            jq empty "$f" || { echo "::error file=$f::invalid JSON"; exit 1; }
+          done
+      - name: yamllint workflows and dependabot config
+        run: |
+          pip install --quiet yamllint
+          yamllint -d '{extends: relaxed, rules: {line-length: disable}}' .github
+
+  compose:
+    name: compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: docker compose config for every project
+        run: |
+          set -euo pipefail
+          DOCKER_USER="$(id -u):$(id -g)"
+          DATA_DIR="$PWD/data"
+          export DOCKER_USER DATA_DIR
+          fail=0
+          for f in projects/*/docker-compose.yml; do
+            echo "== $f"
+            ( cd "$(dirname "$f")" && docker compose config --quiet ) || { echo "::error file=$f::compose config failed"; fail=1; }
+          done
+          exit $fail
+
+  images:
+    name: image (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - elasticsearch/2.4
+          - elasticsearch/5.6.12
+          - elasticsearch/6.8.5
+          - elasticsearch/7.5.1
+          - elasticsearch/7.17.15
+          - elasticsearch/8.12.2-beta
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build images/${{ matrix.image }} (no push)
+        run: docker build -t pelias-ci:build "images/${{ matrix.image }}"
+
+  # Single stable required-check name for branch protection and Dependabot auto-merge.
+  ci:
+    name: ci
+    if: always()
+    needs: [lint, compose, images]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: All CI jobs must succeed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done

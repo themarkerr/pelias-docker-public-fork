@@ -1,0 +1,118 @@
+name: Dependabot auto-merge
+
+on: pull_request
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Fetch metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      # Fail-closed policy: patch/minor only, only for ecosystems this repo's CI can really verify,
+      # and never for the actions that run with the release-bot key.
+      - name: Decide whether to auto-merge
+        id: decide
+        env:
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          DEPENDENCIES: ${{ steps.meta.outputs.dependency-names }}
+          # Ecosystems auto-merged here ('*' = all). Names are normalised: '-' becomes '_'.
+          ALLOWED_ECOSYSTEMS: |
+            docker
+            github_actions
+        run: |
+          set -euo pipefail
+          merge=true
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch|version-update:semver-minor) ;;
+            *) merge=false; echo "update type '$UPDATE_TYPE' is not patch/minor: human review" ;;
+          esac
+          eco="${ECOSYSTEM//-/_}"
+          if [ "$merge" = true ] && { [ -z "$eco" ] || ! printf '%s\n' "$ALLOWED_ECOSYSTEMS" | grep -qxF -e '*' -e "$eco"; }; then
+            merge=false
+            echo "ecosystem '$ECOSYSTEM' is not auto-merged in this repo: human review"
+          fi
+          IFS=',' read -ra deps <<<"$DEPENDENCIES"
+          for d in "${deps[@]}"; do
+            d="${d// /}"
+            case "$d" in
+              actions/create-github-app-token|dependabot/fetch-metadata)
+                merge=false
+                echo "$d runs with the release-bot key: human review" ;;
+            esac
+          done
+          echo "update-type=$UPDATE_TYPE ecosystem=$ECOSYSTEM merge=$merge"
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+
+      # Merging with an App token (not GITHUB_TOKEN) so the merge triggers push workflows (releases, publishes).
+      - name: Create release-bot token
+        id: app
+        continue-on-error: true
+        if: steps.decide.outputs.merge == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Wait for required checks, then enable auto-merge
+        if: steps.decide.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGE_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
+          APP_OUTCOME: ${{ steps.app.outcome }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          # Check names (as shown on the PR) that must succeed before merging.
+          REQUIRED_CHECKS: |
+            ci
+        run: |
+          set -euo pipefail
+          req=$(printf '%s' "$REQUIRED_CHECKS" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          if [ "$req" = "[]" ]; then
+            echo "::error::REQUIRED_CHECKS is empty; refusing to merge without a CI gate"
+            exit 1
+          fi
+          deadline=$((SECONDS + 3300))
+          while :; do
+            if runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" --paginate --jq '.check_runs[] | {name, status, conclusion}' | jq -s .); then
+              verdict=$(jq -r --argjson req "$req" '
+                map(select(.name != "auto-merge")) as $r
+                | if ($r | any(.status == "completed" and ((.conclusion // "") | IN("failure","cancelled","timed_out","action_required","startup_failure","stale")))) then "fail"
+                  elif ($r | any(.status != "completed")) then "wait"
+                  elif ($req | all(. as $n | $r | any(.name == $n and .conclusion == "success"))) then "pass"
+                  else "wait" end' <<<"$runs")
+              echo "verdict: $verdict"
+              case "$verdict" in
+                pass) break ;;
+                fail) echo "::error::A check failed; not enabling auto-merge"; exit 1 ;;
+              esac
+            else
+              echo "check-runs lookup failed; retrying"
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Timed out waiting for required checks: $req"
+              exit 1
+            fi
+            sleep 30
+          done
+          if [ "$APP_OUTCOME" != "success" ]; then
+            echo "::warning::release-bot token unavailable; merging with GITHUB_TOKEN (push workflows will not run for this merge)"
+          fi
+          GH_TOKEN="$MERGE_TOKEN" gh pr merge --auto --squash "$PR_URL"
