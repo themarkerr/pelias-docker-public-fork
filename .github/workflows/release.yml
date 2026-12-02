@@ -1,0 +1,76 @@
+name: Release
+
+# Frozen-ref fast-forward dev -> master via the shared release-v1 workflows (same model as the scraper repos). Nothing
+# else moves master. Gated on the `ci` check having passed on the exact release SHA.
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: "Optional dev SHA to release up to (blank = current dev tip). Must be a commit on dev."
+        required: false
+        default: ""
+      skip_shas:
+        description: "Optional space-separated dev commit SHAs to leave out of this release (e.g. a merged-too-early PR). Each is reverted, then immediately un-reverted, on dev (one push) — the revert commit is what ships to master. Requires release_sha to be blank or equal to dev's current tip."
+        required: false
+        default: ""
+      version:
+        description: "Optional curated release tag, e.g. v1.2.0."
+        required: false
+        default: ""
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/dev'
+    uses: themarkerr/reusable-workflows/.github/workflows/release-resolve.yml@release-v1
+    with:
+      main_branch: master
+      release_sha: ${{ inputs.release_sha }}
+      skip_shas: ${{ inputs.skip_shas }}
+    secrets:
+      deploy_key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+
+  ci-gate:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Require a green `ci` check on the release SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REL: ${{ needs.resolve.outputs.rel }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 2400))
+          while :; do
+            state=$(gh api "repos/$REPO/commits/$REL/check-runs?per_page=100" --paginate \
+              --jq '[.check_runs[] | select(.name == "ci")] | sort_by(.started_at) | last | (.conclusion // .status // "missing")')
+            echo "ci on $REL: $state"
+            case "$state" in
+              success) exit 0 ;;
+              missing|queued|in_progress|waiting|pending|null) ;;
+              *) echo "::error::ci is '$state' on $REL; refusing to release"; exit 1 ;;
+            esac
+            [ "$SECONDS" -lt "$deadline" ] || { echo "::error::timed out waiting for ci on $REL"; exit 1; }
+            sleep 30
+          done
+
+  release:
+    needs: [resolve, ci-gate]
+    uses: themarkerr/reusable-workflows/.github/workflows/release-promote.yml@release-v1
+    with:
+      main_branch: master
+      rel: ${{ needs.resolve.outputs.rel }}
+      version: ${{ inputs.version }}
+    secrets:
+      deploy_key: ${{ secrets.RELEASE_DEPLOY_KEY }}

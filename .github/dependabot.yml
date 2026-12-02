@@ -1,0 +1,31 @@
+version: 2
+updates:
+  # Each images/elasticsearch/<version> directory is an intentional version pin, so majors are never proposed.
+  # Without `groups:` the ignore rule makes every artifact arrive as its own PR.
+  - package-ecosystem: "docker"
+    directories:
+      - "/images/elasticsearch/*"
+      - "/images/valhalla"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      docker-minor-patch:
+        update-types: ["minor", "patch"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      actions-minor-patch:
+        update-types: ["minor", "patch"]
+  # Never auto-merged: the acceptance-tests pointer needs a human look.
+  - package-ecosystem: "gitsubmodule"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
