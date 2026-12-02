@@ -1,16 +1,16 @@
 name: Release
 
-# Frozen-ref fast-forward dev -> master via the shared release-v1 workflows (same model as the scraper repos). Nothing
-# else moves master. Gated on the `ci` check having passed on the exact release SHA.
+# Frozen-ref fast-forward develop -> main via the shared release-v1 workflows (same model as the scraper repos). Nothing
+# else moves main. Gated on the `ci` check having passed on the exact release SHA.
 on:
   workflow_dispatch:
     inputs:
       release_sha:
-        description: "Optional dev SHA to release up to (blank = current dev tip). Must be a commit on dev."
+        description: "Optional develop SHA to release up to (blank = current develop tip). Must be a commit on develop."
         required: false
         default: ""
       skip_shas:
-        description: "Optional space-separated dev commit SHAs to leave out of this release (e.g. a merged-too-early PR). Each is reverted, then immediately un-reverted, on dev (one push) — the revert commit is what ships to master. Requires release_sha to be blank or equal to dev's current tip."
+        description: "Optional space-separated develop commit SHAs to leave out of this release (e.g. a merged-too-early PR). Each is reverted, then immediately un-reverted, on develop (one push) — the revert commit is what ships to main. Requires release_sha to be blank or equal to develop's current tip."
         required: false
         default: ""
       version:
@@ -30,10 +30,11 @@ permissions:
 
 jobs:
   resolve:
-    if: github.ref == 'refs/heads/dev'
+    if: github.ref == 'refs/heads/develop'
     uses: themarkerr/reusable-workflows/.github/workflows/release-resolve.yml@release-v1
     with:
-      main_branch: master
+      dev_branch: develop
+      main_branch: main
       release_sha: ${{ inputs.release_sha }}
       skip_shas: ${{ inputs.skip_shas }}
     secrets:
@@ -69,7 +70,7 @@ jobs:
     needs: [resolve, ci-gate]
     uses: themarkerr/reusable-workflows/.github/workflows/release-promote.yml@release-v1
     with:
-      main_branch: master
+      main_branch: main
       rel: ${{ needs.resolve.outputs.rel }}
       version: ${{ inputs.version }}
     secrets:
